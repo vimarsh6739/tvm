@@ -151,6 +151,7 @@ def _flash_attention_jvp_multihead_kernel(
     Grid: (B*H, triton.cdiv(L, BLOCK_M))
     """
     # Get program IDs
+    # T_Q=None selects the primal for VTC, including the M and LI stores.
     pid_bh = tl.program_id(0)  # Combined batch and head index
     pid_m = tl.program_id(1)  # Query block index
 
@@ -167,32 +168,37 @@ def _flash_attention_jvp_multihead_kernel(
     q_base = Q + pid_b * stride_qb + pid_h * stride_qh
     k_base = K + pid_b * stride_kb + pid_h * stride_kh
     v_base = V + pid_b * stride_vb + pid_h * stride_vh
-    tq_base = T_Q + pid_b * stride_tqb + pid_h * stride_tqh
-    tk_base = T_K + pid_b * stride_tkb + pid_h * stride_tkh
-    tv_base = T_V + pid_b * stride_tvb + pid_h * stride_tvh
+    if T_Q is not None:
+        tq_base = T_Q + pid_b * stride_tqb + pid_h * stride_tqh
+        tk_base = T_K + pid_b * stride_tkb + pid_h * stride_tkh
+        tv_base = T_V + pid_b * stride_tvb + pid_h * stride_tvh
     y_base = Y + pid_b * stride_yb + pid_h * stride_yh
-    ty_base = T_Y + pid_b * stride_tyb + pid_h * stride_tyh
+    if T_Q is not None:
+        ty_base = T_Y + pid_b * stride_tyb + pid_h * stride_tyh
 
     # Load query block
     q_ptrs = q_base + offs_m[:, None] * stride_ql + offs_d[None, :] * stride_qd
-    tq_ptrs = tq_base + offs_m[:, None] * stride_tql + offs_d[None, :] * stride_tqd
+    if T_Q is not None:
+        tq_ptrs = tq_base + offs_m[:, None] * stride_tql + offs_d[None, :] * stride_tqd
 
     mask_d = offs_d < D_head
     mask_m = offs_m < L
     mask_m_d = mask_m[:, None] & mask_d[None, :]
 
     q = tl.load(q_ptrs, mask=mask_m_d, other=0.0)
-    tq = tl.load(tq_ptrs, mask=mask_m_d, other=0.0)
+    if T_Q is not None:
+        tq = tl.load(tq_ptrs, mask=mask_m_d, other=0.0)
 
     # Initialize accumulators following Flash Attention pattern
     m_i = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32) + 1.0
     acc = tl.zeros([BLOCK_M, D_head_pow2], dtype=tl.float32)
-    g_acc = tl.zeros([BLOCK_M, D_head_pow2], dtype=tl.float32)
-    mu_i = tl.zeros(
-        [BLOCK_M], dtype=tl.float32
-    )  # since we use alpha from m_i, we don't need to init to -inf
-    p_tv_acc = tl.zeros([BLOCK_M, D_head_pow2], dtype=tl.float32)
+    if T_Q is not None:
+        g_acc = tl.zeros([BLOCK_M, D_head_pow2], dtype=tl.float32)
+        mu_i = tl.zeros(
+            [BLOCK_M], dtype=tl.float32
+        )  # since we use alpha from m_i, we don't need to init to -inf
+        p_tv_acc = tl.zeros([BLOCK_M, D_head_pow2], dtype=tl.float32)
 
     # Loop over key/value blocks
     for start_n in range(0, L_kv, BLOCK_N):
@@ -204,25 +210,29 @@ def _flash_attention_jvp_multihead_kernel(
         # Load key and value blocks
         k_ptrs = k_base + offs_n_curr[:, None] * stride_kl + offs_d[None, :] * stride_kd
         v_ptrs = v_base + offs_n_curr[:, None] * stride_vl + offs_d[None, :] * stride_vd
-        tk_ptrs = (
-            tk_base + offs_n_curr[:, None] * stride_tkl + offs_d[None, :] * stride_tkd
-        )
-        tv_ptrs = (
-            tv_base + offs_n_curr[:, None] * stride_tvl + offs_d[None, :] * stride_tvd
-        )
+        if T_Q is not None:
+            tk_ptrs = (
+                tk_base + offs_n_curr[:, None] * stride_tkl + offs_d[None, :] * stride_tkd
+            )
+            tv_ptrs = (
+                tv_base + offs_n_curr[:, None] * stride_tvl + offs_d[None, :] * stride_tvd
+            )
 
         k = tl.load(k_ptrs, mask=mask_n_d, other=0.0)
         v = tl.load(v_ptrs, mask=mask_n_d, other=0.0)
-        tk = tl.load(tk_ptrs, mask=mask_n_d, other=0.0)
-        tv = tl.load(tv_ptrs, mask=mask_n_d, other=0.0)
+        if T_Q is not None:
+            tk = tl.load(tk_ptrs, mask=mask_n_d, other=0.0)
+            tv = tl.load(tv_ptrs, mask=mask_n_d, other=0.0)
 
         # Compute attention scores
         qk = tl.dot(q, tl.trans(k))  # mathias: a
-        tqk = tl.dot(tq, tl.trans(k)) + tl.dot(q, tl.trans(tk))  # mathias: c
+        if T_Q is not None:
+            tqk = tl.dot(tq, tl.trans(k)) + tl.dot(q, tl.trans(tk))  # mathias: c
 
         # Mask invalid positions first
         qk = tl.where(mask_n[None, :], qk, float("-inf"))
-        tqk = tl.where(mask_n[None, :], tqk, 0.0)
+        if T_Q is not None:
+            tqk = tl.where(mask_n[None, :], tqk, 0.0)
 
         # Online softmax computation following Flash Attention
         # m_ij = tl.maximum(m_i + tl.log(l_i), tl.max(qk, 1) * scale) # TODO @Mathias: this is how tridao does it. check what is more accurate
@@ -244,25 +254,26 @@ def _flash_attention_jvp_multihead_kernel(
         acc = acc * alpha[:, None] + tl.dot(p_typed, v)
 
         # JVP accumulator: (p * tqk) @ v
-        p_tqk = p * (
-            tqk * scale  # mathias: f
-        )  # Apply scale to tangent scores                              # mathias: j'ish (= r * f). but scaled by a factor of 1/4.5 - 1/7.0
+        if T_Q is not None:
+            p_tqk = p * (
+                tqk * scale  # mathias: f
+            )  # Apply scale to tangent scores                              # mathias: j'ish (= r * f). but scaled by a factor of 1/4.5 - 1/7.0
 
-        # Update mu: sum(p * tqk)
-        mu_ij = tl.sum(p_tqk, 1)  # mathias: l
-        mu_i = mu_i * alpha + mu_ij
+            # Update mu: sum(p * tqk)
+            mu_ij = tl.sum(p_tqk, 1)  # mathias: l
+            mu_i = mu_i * alpha + mu_ij
 
-        p_tqk_typed = p_tqk.to(q.dtype)  # Cast tangent weights too
-        g_acc = g_acc * alpha[:, None] + tl.dot(
-            p_tqk_typed, v
-        )  # mathias: p? not exactly. unscaled
+            p_tqk_typed = p_tqk.to(q.dtype)  # Cast tangent weights too
+            g_acc = g_acc * alpha[:, None] + tl.dot(
+                p_tqk_typed, v
+            )  # mathias: p? not exactly. unscaled
 
-        # g_acc2 = g_acc * alpha[:, None] + tl.dot(o_unscaled.to(q.dtype), v)
+            # g_acc2 = g_acc * alpha[:, None] + tl.dot(o_unscaled.to(q.dtype), v)
 
-        # Update p @ tv accumulator
-        p_tv_acc = p_tv_acc * alpha[:, None] + tl.dot(
-            p_typed, tv
-        )  # mathias: q? without l_i scale again
+            # Update p @ tv accumulator
+            p_tv_acc = p_tv_acc * alpha[:, None] + tl.dot(
+                p_typed, tv
+            )  # mathias: q? without l_i scale again
 
         # Update max
         m_i = m_ij
@@ -271,23 +282,28 @@ def _flash_attention_jvp_multihead_kernel(
     m_i += tl.math.log(l_i)
     y_out = acc / l_i[:, None]
 
-    t_p_v = g_acc - mu_i[:, None] * y_out  # mathias:  p. (mu_i / l_i) = m
-    t_y_out = (t_p_v + p_tv_acc) / l_i[:, None]
+    if T_Q is not None:
+        t_p_v = g_acc - mu_i[:, None] * y_out  # mathias:  p. (mu_i / l_i) = m
+        t_y_out = (t_p_v + p_tv_acc) / l_i[:, None]
 
     # Store outputs
     y_ptrs = y_base + offs_m[:, None] * stride_yl + offs_d[None, :] * stride_yd
-    ty_ptrs = ty_base + offs_m[:, None] * stride_tyl + offs_d[None, :] * stride_tyd
+    if T_Q is not None:
+        ty_ptrs = ty_base + offs_m[:, None] * stride_tyl + offs_d[None, :] * stride_tyd
 
     tl.store(y_ptrs, y_out, mask=mask_m_d)
-    tl.store(ty_ptrs, t_y_out, mask=mask_m_d)
+    if T_Q is not None:
+        tl.store(ty_ptrs, t_y_out, mask=mask_m_d)
 
     # Store max
     # m_ptrs = M + off_hz * N_CTX + offs_m
     m_ptrs = M + pid_bh * L_div_up + offs_m
-    mu_ptrs = MU + pid_bh * L_div_up + offs_m
+    if T_Q is not None:
+        mu_ptrs = MU + pid_bh * L_div_up + offs_m
     li_ptrs = LI + pid_bh * L_div_up + offs_m
     tl.store(m_ptrs, m_i)
-    tl.store(mu_ptrs, mu_i / l_i)
+    if T_Q is not None:
+        tl.store(mu_ptrs, mu_i / l_i)
     tl.store(li_ptrs, l_i)
     # tl.store(m_ptrs, lse_i)
 
